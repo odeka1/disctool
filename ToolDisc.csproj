@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ToolDisc</AssemblyName>
+    <RootNamespace>ToolDisc</RootNamespace>
+    <Version>1.0.6</Version>
+    <Product>ToolDisc</Product>
+    <Description>Discord Quest Automation Desktop Tool (Video &amp; Desktop Game Dummy Runner)</Description>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="app.ico" LogicalName="ToolDisc.app.ico" />
+  </ItemGroup>
+
+</Project>

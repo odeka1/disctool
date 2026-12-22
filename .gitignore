@@ -1,0 +1,27 @@
+# Build artifacts
+bin/
+obj/
+out/
+publish/
+*.msi
+
+# Local secrets & token history
+token_history.json
+*.key
+id_ed25519*
+id_rsa*
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Logs & temporary files
+*.log
+*.tmp
+TestResults/
