@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 namespace ToolDisc;
 
@@ -46,6 +47,14 @@ public sealed record QuestItemInfo(
     string? EmbeddedExecutablePath = null);
 
 /// <summary>
+/// Result returned by ScanQuestsAsync without running any quest.
+/// </summary>
+public sealed record ScanResult(
+    string AccountDisplay,
+    List<QuestItemInfo> Quests,
+    List<string> SkippedSummaries);
+
+/// <summary>
 /// Handles Discord API requests, browser header emulation, rate-limit handling,
 /// 1:1 real-time Video Quest progress, and safe dummy-process execution for Desktop Game Quests.
 /// </summary>
@@ -55,20 +64,24 @@ public sealed class DiscordQuestClient
     private const string DiscordAppUrl = "https://discord.com/app";
     private const string DiscordApiBase = "https://discord.com/api/v9";
 
-    // Chrome Windows latest stable build (December 2026: Chrome 159)
-    public const string ChromeMajorVersion = "159";
-    public const string ChromeFullVersion = "159.0.0.0";
-    public const string ChromeUserAgent =
+    private const string FallbackChromeMajorVersion = "159";
+    public static string ChromeMajorVersion { get; } = DetectInstalledChromeMajorVersion();
+    public static string ChromeFullVersion { get; } = $"{ChromeMajorVersion}.0.0.0";
+    public static string ChromeUserAgent { get; } =
         $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ChromeFullVersion} Safari/537.36";
-    public const string ChromeSecChUa =
+    public static string ChromeSecChUa { get; } =
         $"\"Google Chrome\";v=\"{ChromeMajorVersion}\", \"Chromium\";v=\"{ChromeMajorVersion}\", \"Not?A_Brand\";v=\"24\"";
+    public static string SystemTimeZoneIana { get; } = DetectSystemTimeZoneIana();
 
     // Fallback build number if extracting from discord.com/app fails
     public const int FallbackClientBuildNumber = 698700;
 
     private const int MaxRateLimitRetries = 5;
-    private const int MaxTransientRetries = 2;
+    private const int MaxTransientRetries = 3;
+    private const int MaxConsecutivePollErrors = 5;
+    private const string DummyStubFileName = "stub_v1.exe";
     private static readonly TimeSpan GameQuestStallTimeout = TimeSpan.FromMinutes(5);
+    private static readonly object StubBuildLock = new();
 
     private static readonly Regex ScriptSrcRegex = new(
         @"<script[^>]+src=[""']((?:https?://[^""']+)?/assets/[^""']+\.js)[""']",
@@ -88,8 +101,16 @@ public sealed class DiscordQuestClient
     private readonly Action<string> _log;
     private readonly Action<string> _onAccountLoaded;
     private readonly Action<string, int, int> _onQuestProgress;
+    private readonly Action<IReadOnlyList<QuestItemInfo>>? _onQuestsDiscovered;
+    private readonly Action<string, string, int, int>? _onQuestStatusChanged;
     private readonly Dictionary<string, string?> _exePathCache = new(StringComparer.Ordinal);
+    private readonly object _skipLock = new();
+    private CancellationTokenSource? _activeQuestCts;
     private string? _activeToken;
+
+    public string? LastFatalError { get; private set; }
+    public int LastCompletedCount { get; private set; }
+    public int LastTotalCount { get; private set; }
 
     private void Log(string message)
     {
@@ -106,23 +127,52 @@ public sealed class DiscordQuestClient
         Action<string> onLog,
         Action<string> onAccountLoaded,
         Action<string, int, int> onQuestProgress)
+        : this(onLog, onAccountLoaded, onQuestProgress, onQuestsDiscovered: null, onQuestStatusChanged: null)
+    {
+    }
+
+    public DiscordQuestClient(
+        Action<string> onLog,
+        Action<string> onAccountLoaded,
+        Action<string, int, int> onQuestProgress,
+        Action<IReadOnlyList<QuestItemInfo>>? onQuestsDiscovered,
+        Action<string, string, int, int>? onQuestStatusChanged)
     {
         _log = onLog ?? throw new ArgumentNullException(nameof(onLog));
         _onAccountLoaded = onAccountLoaded ?? throw new ArgumentNullException(nameof(onAccountLoaded));
         _onQuestProgress = onQuestProgress ?? throw new ArgumentNullException(nameof(onQuestProgress));
+        _onQuestsDiscovered = onQuestsDiscovered;
+        _onQuestStatusChanged = onQuestStatusChanged;
+    }
+
+    /// <summary>
+    /// Cancels only the currently executing quest so the runner advances to the next one.
+    /// </summary>
+    public void SkipCurrentQuest()
+    {
+        lock (_skipLock)
+        {
+            try
+            {
+                _activeQuestCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     public Task RunAsync(string userToken, bool autoEnroll, CancellationToken cancellationToken)
     {
-        return RunAsync(userToken, autoEnroll, includeGameQuests: true, cancellationToken);
+        return RunAsync(userToken, autoEnroll, includeGameQuests: true, cancellationToken, preselectedQuests: null);
     }
 
     /// <summary>
-    /// Runs the full Discord Quest automation flow until completion, cancellation, or fatal auth error.
+    /// Verifies the user token and returns eligible quests without running them.
+    /// Returns null when Discord rejects authentication (HTTP 401/403).
     /// </summary>
-    public async Task RunAsync(
+    public async Task<ScanResult?> ScanQuestsAsync(
         string userToken,
-        bool autoEnroll,
         bool includeGameQuests,
         CancellationToken cancellationToken)
     {
@@ -133,34 +183,25 @@ public sealed class DiscordQuestClient
 
         string cleanToken = userToken.Trim().Trim('"');
         _activeToken = cleanToken;
+        LastFatalError = null;
+        LastCompletedCount = 0;
+        LastTotalCount = 0;
 
-        using var handler = new HttpClientHandler
-        {
-            UseCookies = true,
-            CookieContainer = new CookieContainer(),
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
-        };
-
-        using var httpClient = new HttpClient(handler)
-        {
-            Timeout = TimeSpan.FromSeconds(45)
-        };
+        using HttpClient httpClient = CreateHttpClient();
 
         Log("Fetching latest client_build_number...");
         int clientBuildNumber = await FetchLatestClientBuildNumberAsync(httpClient, cancellationToken);
         string superPropertiesBase64 = BuildSuperPropertiesBase64(clientBuildNumber);
-        Log($"Client profile: Chrome {ChromeMajorVersion} (Windows), build {clientBuildNumber}.");
+        Log($"Client profile: Chrome {ChromeMajorVersion} (Windows), tz {SystemTimeZoneIana}, build {clientBuildNumber}.");
 
         try
         {
-            // Step 1: Verify token via /users/@me
             Log("Checking token via /api/v9/users/@me...");
             string accountDisplay = await VerifyAccountAsync(httpClient, cleanToken, superPropertiesBase64, cancellationToken);
             _onAccountLoaded(accountDisplay);
             Log($"Signed in: {accountDisplay}");
 
-            // Step 2: Fetch and filter quests
-            Log("Loading quests from /api/v9/quests/@me...");
+            Log("Scanning quests from /api/v9/quests/@me...");
             (List<QuestItemInfo> quests, List<string> skippedSummaries) = await FetchAndInspectQuestsAsync(
                 httpClient, cleanToken, superPropertiesBase64, includeGameQuests, cancellationToken);
 
@@ -174,10 +215,104 @@ public sealed class DiscordQuestClient
                 string kindText = includeGameQuests ? "video/game" : "video";
                 Log($"No eligible {kindText} quests found.");
                 _onQuestProgress("No eligible quests", 0, 100);
-                return;
+            }
+            else
+            {
+                Log($"Found {quests.Count} eligible quest(s):");
+                for (int i = 0; i < quests.Count; i++)
+                {
+                    QuestItemInfo q = quests[i];
+                    string kindLabel = q.Kind == QuestKind.Video ? "Video" : "Game";
+                    Log($"  [{i + 1}] ({kindLabel}) {q.Name} | {q.TaskType} | {(int)Math.Floor(q.InitialProgressSeconds)}/{q.TargetSeconds}s | Enrolled: {(q.IsEnrolled ? "Yes" : "No")}");
+                }
             }
 
-            Log($"Found {quests.Count} eligible quest(s):");
+            _onQuestsDiscovered?.Invoke(quests);
+            return new ScanResult(accountDisplay, quests, skippedSummaries);
+        }
+        catch (DiscordAuthException authEx)
+        {
+            LastFatalError = $"HTTP {(int)authEx.StatusCode} ({authEx.StatusCode})";
+            Log($"[STOPPED - {LastFatalError}] {authEx.Message}");
+            Log("Stopped to protect your account. Check your token or account status.");
+            return null;
+        }
+        finally
+        {
+            _activeToken = null;
+            Program.TrimProcessMemory();
+        }
+    }
+
+    /// <summary>
+    /// Runs the full Discord Quest automation flow until completion, cancellation, or fatal auth error.
+    /// If preselectedQuests is provided, runs those quests directly instead of re-scanning.
+    /// </summary>
+    public async Task RunAsync(
+        string userToken,
+        bool autoEnroll,
+        bool includeGameQuests,
+        CancellationToken cancellationToken,
+        IReadOnlyList<QuestItemInfo>? preselectedQuests = null)
+    {
+        if (string.IsNullOrWhiteSpace(userToken))
+        {
+            throw new ArgumentException("User token is required.", nameof(userToken));
+        }
+
+        string cleanToken = userToken.Trim().Trim('"');
+        _activeToken = cleanToken;
+        LastFatalError = null;
+        LastCompletedCount = 0;
+        LastTotalCount = 0;
+
+        using HttpClient httpClient = CreateHttpClient();
+
+        Log("Fetching latest client_build_number...");
+        int clientBuildNumber = await FetchLatestClientBuildNumberAsync(httpClient, cancellationToken);
+        string superPropertiesBase64 = BuildSuperPropertiesBase64(clientBuildNumber);
+        Log($"Client profile: Chrome {ChromeMajorVersion} (Windows), tz {SystemTimeZoneIana}, build {clientBuildNumber}.");
+
+        try
+        {
+            // Step 1: Verify token via /users/@me
+            Log("Checking token via /api/v9/users/@me...");
+            string accountDisplay = await VerifyAccountAsync(httpClient, cleanToken, superPropertiesBase64, cancellationToken);
+            _onAccountLoaded(accountDisplay);
+            Log($"Signed in: {accountDisplay}");
+
+            // Step 2: Use preselected quests or fetch & filter quests
+            List<QuestItemInfo> quests;
+            if (preselectedQuests is not null && preselectedQuests.Count > 0)
+            {
+                quests = preselectedQuests.ToList();
+                Log($"Running {quests.Count} selected quest(s):");
+            }
+            else
+            {
+                Log("Loading quests from /api/v9/quests/@me...");
+                (List<QuestItemInfo> fetched, List<string> skippedSummaries) = await FetchAndInspectQuestsAsync(
+                    httpClient, cleanToken, superPropertiesBase64, includeGameQuests, cancellationToken);
+
+                foreach (string skipped in skippedSummaries)
+                {
+                    Log($"  [Skipped] {skipped}");
+                }
+
+                quests = fetched;
+                if (quests.Count == 0)
+                {
+                    string kindText = includeGameQuests ? "video/game" : "video";
+                    Log($"No eligible {kindText} quests found.");
+                    _onQuestProgress("No eligible quests", 0, 100);
+                    return;
+                }
+
+                Log($"Found {quests.Count} eligible quest(s):");
+                _onQuestsDiscovered?.Invoke(quests);
+            }
+
+            LastTotalCount = quests.Count;
             for (int i = 0; i < quests.Count; i++)
             {
                 QuestItemInfo q = quests[i];
@@ -193,31 +328,73 @@ public sealed class DiscordQuestClient
 
                 QuestItemInfo quest = quests[i];
                 Log($"--- [{i + 1}/{quests.Count}] {quest.Name} ({quest.TaskType}) ---");
+                _onQuestStatusChanged?.Invoke(
+                    quest.Id,
+                    "Running",
+                    Math.Clamp((int)Math.Floor(quest.InitialProgressSeconds), 0, Math.Max(1, quest.TargetSeconds)),
+                    quest.TargetSeconds);
 
-                bool done = quest.Kind == QuestKind.Video
-                    ? await ProcessVideoQuestAsync(
-                        httpClient,
-                        cleanToken,
-                        superPropertiesBase64,
-                        quest,
-                        i + 1,
-                        quests.Count,
-                        autoEnroll,
-                        cancellationToken)
-                    : await ProcessDesktopGameQuestAsync(
-                        httpClient,
-                        cleanToken,
-                        superPropertiesBase64,
-                        quest,
-                        i + 1,
-                        quests.Count,
-                        autoEnroll,
-                        cancellationToken);
+                bool done = false;
+                bool skippedByUser = false;
+
+                using (var questCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    lock (_skipLock)
+                    {
+                        _activeQuestCts = questCts;
+                    }
+
+                    try
+                    {
+                        done = quest.Kind == QuestKind.Video
+                            ? await ProcessVideoQuestAsync(
+                                httpClient,
+                                cleanToken,
+                                superPropertiesBase64,
+                                quest,
+                                i + 1,
+                                quests.Count,
+                                autoEnroll,
+                                questCts.Token)
+                            : await ProcessDesktopGameQuestAsync(
+                                httpClient,
+                                cleanToken,
+                                superPropertiesBase64,
+                                quest,
+                                i + 1,
+                                quests.Count,
+                                autoEnroll,
+                                questCts.Token);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        skippedByUser = true;
+                        Log($"Skipped \"{quest.Name}\" by user.");
+                    }
+                    finally
+                    {
+                        lock (_skipLock)
+                        {
+                            _activeQuestCts = null;
+                        }
+                    }
+                }
 
                 if (done)
                 {
                     completedCount++;
+                    _onQuestStatusChanged?.Invoke(quest.Id, "Done", quest.TargetSeconds, quest.TargetSeconds);
                 }
+                else
+                {
+                    _onQuestStatusChanged?.Invoke(
+                        quest.Id,
+                        "Skipped",
+                        Math.Clamp((int)Math.Floor(quest.InitialProgressSeconds), 0, Math.Max(1, quest.TargetSeconds)),
+                        quest.TargetSeconds);
+                }
+
+                _ = skippedByUser;
 
                 // Short pause between quests (3-7s)
                 if (i < quests.Count - 1)
@@ -228,11 +405,13 @@ public sealed class DiscordQuestClient
                 }
             }
 
+            LastCompletedCount = completedCount;
             Log($"Done. Completed {completedCount}/{quests.Count} quest(s).");
         }
         catch (DiscordAuthException authEx)
         {
-            Log($"[STOPPED - HTTP {(int)authEx.StatusCode} ({authEx.StatusCode})] {authEx.Message}");
+            LastFatalError = $"HTTP {(int)authEx.StatusCode} ({authEx.StatusCode})";
+            Log($"[STOPPED - {LastFatalError}] {authEx.Message}");
             Log("Stopped to protect your account. Check your token or account status.");
         }
         finally
@@ -240,6 +419,78 @@ public sealed class DiscordQuestClient
             _activeToken = null;
             Program.TrimProcessMemory();
         }
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var handler = new HttpClientHandler
+        {
+            UseCookies = true,
+            CookieContainer = new CookieContainer(),
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
+        };
+
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(45)
+        };
+    }
+
+    private static string DetectInstalledChromeMajorVersion()
+    {
+        try
+        {
+            string[] candidates =
+            [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Google", "Chrome", "Application", "chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "Application", "chrome.exe")
+            ];
+
+            foreach (string path in candidates)
+            {
+                if (!File.Exists(path))
+                    continue;
+
+                int major = FileVersionInfo.GetVersionInfo(path).ProductMajorPart;
+                if (major >= 120)
+                {
+                    return major.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+
+            if (Registry.GetValue(@"HKEY_CURRENT_USER\Software\Google\Chrome\BLBeacon", "version", null) is string regVersion)
+            {
+                int dotIdx = regVersion.IndexOf('.');
+                string majorPart = dotIdx > 0 ? regVersion[..dotIdx] : regVersion;
+                if (int.TryParse(majorPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int regMajor) && regMajor >= 120)
+                {
+                    return regMajor.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return FallbackChromeMajorVersion;
+    }
+
+    private static string DetectSystemTimeZoneIana()
+    {
+        try
+        {
+            if (TimeZoneInfo.TryConvertWindowsIdToIanaId(TimeZoneInfo.Local.Id, out string? iana) &&
+                !string.IsNullOrWhiteSpace(iana))
+            {
+                return iana;
+            }
+        }
+        catch
+        {
+        }
+
+        return "UTC";
     }
 
     private async Task<int> FetchLatestClientBuildNumberAsync(HttpClient httpClient, CancellationToken cancellationToken)
@@ -768,6 +1019,7 @@ public sealed class DiscordQuestClient
 
         int currentUiSeconds = Math.Clamp((int)Math.Floor(virtualTimestamp), 0, quest.TargetSeconds);
         _onQuestProgress($"[{index}/{totalQuests}] {quest.Name}", currentUiSeconds, quest.TargetSeconds);
+        _onQuestStatusChanged?.Invoke(quest.Id, "Running", currentUiSeconds, quest.TargetSeconds);
         Log($"Video progress started: \"{quest.Name}\" ({currentUiSeconds}/{quest.TargetSeconds}s).");
 
         while (true)
@@ -812,6 +1064,7 @@ public sealed class DiscordQuestClient
             }
 
             _onQuestProgress($"[{index}/{totalQuests}] {quest.Name}", timestampToSend, quest.TargetSeconds);
+            _onQuestStatusChanged?.Invoke(quest.Id, "Running", timestampToSend, quest.TargetSeconds);
 
             bool serverCompleted = CheckTaskCompleted(progressBody, quest.TaskType);
             Log($"Sent {timestampToSend}/{quest.TargetSeconds}s (completed={serverCompleted}).");
@@ -819,6 +1072,7 @@ public sealed class DiscordQuestClient
             if (serverCompleted || timestampToSend >= quest.TargetSeconds)
             {
                 _onQuestProgress($"[{index}/{totalQuests}] {quest.Name}", quest.TargetSeconds, quest.TargetSeconds);
+                _onQuestStatusChanged?.Invoke(quest.Id, "Done", quest.TargetSeconds, quest.TargetSeconds);
                 Log($"Completed \"{quest.Name}\".");
                 return true;
             }
@@ -866,19 +1120,23 @@ public sealed class DiscordQuestClient
             return false;
         }
 
+        Log("Tip: Make sure Discord Desktop is signed into the same account.");
         using DummyGameSession dummySession = LaunchDummyGameProcess(
             quest.ApplicationId,
             quest.ApplicationName ?? quest.Name,
-            relativeExePath);
+            relativeExePath,
+            Log);
 
         Log($"Dummy started: {relativeExePath} (PID {dummySession.ProcessId}). Polling every 15-20s...");
 
         int initialUiSeconds = Math.Clamp((int)Math.Floor(currentProgress), 0, quest.TargetSeconds);
         _onQuestProgress($"[{index}/{totalQuests}] [Game] {quest.Name}", initialUiSeconds, quest.TargetSeconds);
+        _onQuestStatusChanged?.Invoke(quest.Id, "Running", initialUiSeconds, quest.TargetSeconds);
 
         double lastProgress = currentProgress;
         DateTimeOffset lastProgressChangedAt = DateTimeOffset.UtcNow;
         bool stallWarned = false;
+        int consecutivePollErrors = 0;
 
         while (true)
         {
@@ -899,8 +1157,40 @@ public sealed class DiscordQuestClient
                 return false;
             }
 
-            (bool found, bool completed, double latestProgress) = await FetchSingleQuestProgressAsync(
-                httpClient, token, superPropertiesBase64, quest.Id, quest.TaskType, lastProgress, cancellationToken);
+            bool found;
+            bool completed;
+            double latestProgress;
+            bool httpOk;
+
+            try
+            {
+                (found, completed, latestProgress, httpOk) = await FetchSingleQuestProgressAsync(
+                    httpClient, token, superPropertiesBase64, quest.Id, quest.TaskType, lastProgress, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not DiscordAuthException)
+            {
+                consecutivePollErrors++;
+                Log($"Poll error ({consecutivePollErrors}/{MaxConsecutivePollErrors}): {ex.Message}. Retrying next cycle...");
+                if (consecutivePollErrors >= MaxConsecutivePollErrors)
+                {
+                    Log("Too many consecutive poll errors. Skipped.");
+                    return false;
+                }
+                continue;
+            }
+
+            if (!httpOk)
+            {
+                consecutivePollErrors++;
+                if (consecutivePollErrors >= MaxConsecutivePollErrors)
+                {
+                    Log($"Progress check failed {consecutivePollErrors} times in a row. Skipped.");
+                    return false;
+                }
+                continue;
+            }
+
+            consecutivePollErrors = 0;
 
             if (!found)
             {
@@ -910,10 +1200,12 @@ public sealed class DiscordQuestClient
 
             int uiSeconds = Math.Clamp((int)Math.Floor(latestProgress), 0, quest.TargetSeconds);
             _onQuestProgress($"[{index}/{totalQuests}] [Game] {quest.Name}", uiSeconds, quest.TargetSeconds);
+            _onQuestStatusChanged?.Invoke(quest.Id, "Running", uiSeconds, quest.TargetSeconds);
 
             if (completed || latestProgress >= quest.TargetSeconds)
             {
                 _onQuestProgress($"[{index}/{totalQuests}] [Game] {quest.Name}", quest.TargetSeconds, quest.TargetSeconds);
+                _onQuestStatusChanged?.Invoke(quest.Id, "Done", quest.TargetSeconds, quest.TargetSeconds);
                 Log($"Completed \"{quest.Name}\" ({uiSeconds}/{quest.TargetSeconds}s).");
                 return true;
             }
@@ -945,7 +1237,7 @@ public sealed class DiscordQuestClient
         }
     }
 
-    private async Task<(bool Found, bool Completed, double ProgressSeconds)> FetchSingleQuestProgressAsync(
+    private async Task<(bool Found, bool Completed, double ProgressSeconds, bool HttpOk)> FetchSingleQuestProgressAsync(
         HttpClient httpClient,
         string token,
         string superPropertiesBase64,
@@ -962,7 +1254,7 @@ public sealed class DiscordQuestClient
         if ((int)statusCode < 200 || (int)statusCode >= 300)
         {
             Log($"Warning: progress check failed (HTTP {(int)statusCode}). Keeping previous value.");
-            return (true, false, fallbackProgress);
+            return (true, false, fallbackProgress, false);
         }
 
         using var doc = JsonDocument.Parse(body);
@@ -981,7 +1273,7 @@ public sealed class DiscordQuestClient
         }
         else
         {
-            return (false, false, 0);
+            return (false, false, 0, true);
         }
 
         foreach (JsonElement quest in questsArray.EnumerateArray())
@@ -993,14 +1285,14 @@ public sealed class DiscordQuestClient
                 continue;
 
             if (!quest.TryGetProperty("user_status", out JsonElement userStatus) || userStatus.ValueKind != JsonValueKind.Object)
-                return (true, false, 0);
+                return (true, false, 0, true);
 
             bool completed = HasNonNullValue(userStatus, "completed_at");
             double progress = ExtractProgressSeconds(userStatus, taskType);
-            return (true, completed, Math.Max(0.0, progress));
+            return (true, completed, Math.Max(0.0, progress), true);
         }
 
-        return (false, false, 0);
+        return (false, false, 0, true);
     }
 
     private async Task<string?> ResolveWindowsExecutableAsync(
@@ -1461,15 +1753,325 @@ public sealed class DiscordQuestClient
         return false;
     }
 
+    /// <summary>
+    /// Compiles a tiny pure-Win32 dummy executable (~5 KB, .NET Framework 4.x) via Windows built-in csc.exe
+    /// so game quests avoid copying the ~70 MB self-contained ToolDisc.exe binary.
+    /// Returns the cached stub path or null if csc.exe is unavailable/fails.
+    /// </summary>
+    public static string? EnsureLightweightDummyStub(Action<string>? log = null)
+    {
+        lock (StubBuildLock)
+        {
+            string dummyRootBase = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ToolDisc",
+                "DummyGames");
+            string stubPath = Path.Combine(dummyRootBase, DummyStubFileName);
+
+            try
+            {
+                if (File.Exists(stubPath) && new FileInfo(stubPath).Length > 1024)
+                {
+                    return stubPath;
+                }
+
+                string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                string csc64 = Path.Combine(windowsDir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+                string csc32 = Path.Combine(windowsDir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+                string? cscPath = File.Exists(csc64) ? csc64 : (File.Exists(csc32) ? csc32 : null);
+
+                if (cscPath is null)
+                {
+                    log?.Invoke("Built-in csc.exe not found; falling back to ToolDisc.exe copy for dummy process.");
+                    return null;
+                }
+
+                Directory.CreateDirectory(dummyRootBase);
+
+                string uniqueTag = Guid.NewGuid().ToString("N");
+                string tempCsPath = Path.Combine(dummyRootBase, $"stub_{uniqueTag}.cs");
+                string tempExePath = Path.Combine(dummyRootBase, $"stub_{uniqueTag}.exe");
+
+                try
+                {
+                    File.WriteAllText(tempCsPath, DummyStubCSharp5Source, Encoding.UTF8);
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = cscPath,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.ArgumentList.Add("/nologo");
+                    psi.ArgumentList.Add("/target:winexe");
+                    psi.ArgumentList.Add("/optimize+");
+                    psi.ArgumentList.Add("/out:" + tempExePath);
+                    psi.ArgumentList.Add(tempCsPath);
+
+                    using Process? proc = Process.Start(psi);
+                    if (proc is null)
+                    {
+                        log?.Invoke("Failed to launch csc.exe; falling back to ToolDisc.exe copy.");
+                        return null;
+                    }
+
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    string stderr = proc.StandardError.ReadToEnd();
+                    if (!proc.WaitForExit(15000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        log?.Invoke("csc.exe timed out; falling back to ToolDisc.exe copy.");
+                        return null;
+                    }
+
+                    if (proc.ExitCode != 0 || !File.Exists(tempExePath) || new FileInfo(tempExePath).Length <= 1024)
+                    {
+                        string detail = TruncateForLog(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+                        log?.Invoke($"Stub build failed ({detail}); falling back to ToolDisc.exe copy.");
+                        return null;
+                    }
+
+                    File.Move(tempExePath, stubPath, overwrite: true);
+                    log?.Invoke($"Compiled lightweight dummy stub ({new FileInfo(stubPath).Length / 1024.0:F1} KB).");
+                    return stubPath;
+                }
+                finally
+                {
+                    try { if (File.Exists(tempCsPath)) File.Delete(tempCsPath); } catch { }
+                    try { if (File.Exists(tempExePath)) File.Delete(tempExePath); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"Stub build error ({ex.Message}); falling back to ToolDisc.exe copy.");
+                return null;
+            }
+        }
+    }
+
+    // Strict C# 5 syntax for Windows built-in .NET Framework 4.x csc.exe.
+    private const string DummyStubCSharp5Source = """
+using System;
+using System.Runtime.InteropServices;
+
+internal static class DummyStub
+{
+    private const uint SynchronizeAccess = 0x00100000;
+    private const uint WaitTimeout = 0x00000102;
+    private const uint WsOverlappedWindow = 0x00CF0000;
+    private const int CwUseDefault = unchecked((int)0x80000000);
+    private const int SwShowMinNoActive = 7;
+    private const uint WmDestroy = 0x0002;
+    private const uint WmTimer = 0x0113;
+    private const uint WatchdogTimerId = 1;
+
+    private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, UIntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WndClassEx
+    {
+        public uint cbSize;
+        public uint style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointStruct
+    {
+        public int x;
+        public int y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Msg
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public UIntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public PointStruct pt;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("psapi.dll")]
+    private static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassExW(ref WndClassEx lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(
+        uint dwExStyle,
+        string lpClassName,
+        string lpWindowName,
+        uint dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        IntPtr hWndParent,
+        IntPtr hMenu,
+        IntPtr hInstance,
+        IntPtr lpParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessageW(out Msg lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref Msg lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessageW(ref Msg lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int nExitCode);
+
+    private static IntPtr _parentHandle = IntPtr.Zero;
+    private static WndProcDelegate _wndProc;
+
+    private static IntPtr WndProc(IntPtr hwnd, uint msg, UIntPtr wParam, IntPtr lParam)
+    {
+        if (msg == WmTimer)
+        {
+            if (_parentHandle != IntPtr.Zero && WaitForSingleObject(_parentHandle, 0) != WaitTimeout)
+            {
+                DestroyWindow(hwnd);
+                return IntPtr.Zero;
+            }
+            return IntPtr.Zero;
+        }
+        if (msg == WmDestroy)
+        {
+            KillTimer(hwnd, (UIntPtr)WatchdogTimerId);
+            PostQuitMessage(0);
+            return IntPtr.Zero;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        int parentPid = 0;
+        if (args.Length < 2 ||
+            !string.Equals(args[0], "--dummy-game", StringComparison.OrdinalIgnoreCase) ||
+            !int.TryParse(args[1], out parentPid))
+        {
+            return;
+        }
+
+        string gameTitle = args.Length >= 3 ? args[2] : "Discord Game";
+        _parentHandle = OpenProcess(SynchronizeAccess, false, (uint)parentPid);
+        IntPtr hInstance = GetModuleHandleW(null);
+        const string className = "ToolDiscDummyHost";
+
+        _wndProc = new WndProcDelegate(WndProc);
+
+        WndClassEx wc = new WndClassEx();
+        wc.cbSize = (uint)Marshal.SizeOf(typeof(WndClassEx));
+        wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc);
+        wc.hInstance = hInstance;
+        wc.lpszClassName = className;
+        RegisterClassExW(ref wc);
+
+        IntPtr hwnd = CreateWindowExW(
+            0,
+            className,
+            gameTitle,
+            WsOverlappedWindow,
+            CwUseDefault,
+            CwUseDefault,
+            320,
+            100,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            hInstance,
+            IntPtr.Zero);
+
+        if (hwnd == IntPtr.Zero)
+        {
+            if (_parentHandle != IntPtr.Zero)
+            {
+                CloseHandle(_parentHandle);
+            }
+            return;
+        }
+
+        ShowWindow(hwnd, SwShowMinNoActive);
+        SetTimer(hwnd, (UIntPtr)WatchdogTimerId, 2000, IntPtr.Zero);
+
+        try
+        {
+            GC.Collect();
+            EmptyWorkingSet(GetCurrentProcess());
+        }
+        catch
+        {
+        }
+
+        Msg msg;
+        while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            TranslateMessage(ref msg);
+            DispatchMessageW(ref msg);
+        }
+
+        GC.KeepAlive(_wndProc);
+        if (_parentHandle != IntPtr.Zero)
+        {
+            CloseHandle(_parentHandle);
+        }
+    }
+}
+""";
+
     private static DummyGameSession LaunchDummyGameProcess(
         string applicationId,
         string gameTitle,
-        string relativeExePath)
+        string relativeExePath,
+        Action<string>? log = null)
     {
-        string templateExePath = ResolveTemplateExecutablePath();
-        string templateDir = Path.GetDirectoryName(templateExePath)
-            ?? throw new InvalidOperationException("Cannot determine ToolDisc.exe directory.");
-
         string safeAppId = new string(applicationId.Where(char.IsLetterOrDigit).ToArray());
         if (string.IsNullOrEmpty(safeAppId))
         {
@@ -1493,25 +2095,37 @@ public sealed class DiscordQuestClient
 
         Directory.CreateDirectory(targetDir);
 
-        File.Copy(templateExePath, targetExePath, overwrite: true);
-
-        // Copy runtime companions when running framework-dependent builds
-        string templateDll = Path.Combine(templateDir, "ToolDisc.dll");
-        if (File.Exists(templateDll))
+        string? stubExePath = EnsureLightweightDummyStub(log);
+        if (!string.IsNullOrEmpty(stubExePath))
         {
-            string[] companionFiles =
-            [
-                "ToolDisc.dll",
-                "ToolDisc.deps.json",
-                "ToolDisc.runtimeconfig.json"
-            ];
+            File.Copy(stubExePath, targetExePath, overwrite: true);
+        }
+        else
+        {
+            string templateExePath = ResolveTemplateExecutablePath();
+            string templateDir = Path.GetDirectoryName(templateExePath)
+                ?? throw new InvalidOperationException("Cannot determine ToolDisc.exe directory.");
 
-            foreach (string fileName in companionFiles)
+            File.Copy(templateExePath, targetExePath, overwrite: true);
+
+            // Copy runtime companions when running framework-dependent builds
+            string templateDll = Path.Combine(templateDir, "ToolDisc.dll");
+            if (File.Exists(templateDll))
             {
-                string src = Path.Combine(templateDir, fileName);
-                if (File.Exists(src))
+                string[] companionFiles =
+                [
+                    "ToolDisc.dll",
+                    "ToolDisc.deps.json",
+                    "ToolDisc.runtimeconfig.json"
+                ];
+
+                foreach (string fileName in companionFiles)
                 {
-                    File.Copy(src, Path.Combine(targetDir, fileName), overwrite: true);
+                    string src = Path.Combine(templateDir, fileName);
+                    if (File.Exists(src))
+                    {
+                        File.Copy(src, Path.Combine(targetDir, fileName), overwrite: true);
+                    }
                 }
             }
         }
@@ -1699,7 +2313,7 @@ public sealed class DiscordQuestClient
             catch (Exception ex) when (transientAttempts < MaxTransientRetries)
             {
                 transientAttempts++;
-                int backoffMs = Random.Shared.Next(8000, 14001);
+                int backoffMs = Random.Shared.Next(4000, 8001);
                 Log($"Temporary network error ({ex.Message}). Retry {transientAttempts}/{MaxTransientRetries} in {backoffMs / 1000.0:F1}s...");
                 await Task.Delay(backoffMs, cancellationToken);
                 continue;
@@ -1738,7 +2352,7 @@ public sealed class DiscordQuestClient
                 if ((int)response.StatusCode >= 500 && transientAttempts < MaxTransientRetries)
                 {
                     transientAttempts++;
-                    int backoffMs = Random.Shared.Next(8000, 14001);
+                    int backoffMs = Random.Shared.Next(4000, 8001);
                     Log($"HTTP {(int)response.StatusCode}. Retry {transientAttempts}/{MaxTransientRetries} in {backoffMs / 1000.0:F1}s...");
                     await Task.Delay(backoffMs, cancellationToken);
                     continue;
@@ -1817,7 +2431,7 @@ public sealed class DiscordQuestClient
         req.Headers.TryAddWithoutValidation("Accept", "*/*");
         req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
         req.Headers.TryAddWithoutValidation("X-Discord-Locale", "en-US");
-        req.Headers.TryAddWithoutValidation("X-Discord-Timezone", "Asia/Saigon");
+        req.Headers.TryAddWithoutValidation("X-Discord-Timezone", SystemTimeZoneIana);
         req.Headers.TryAddWithoutValidation("Sec-Ch-Ua", ChromeSecChUa);
         req.Headers.TryAddWithoutValidation("Sec-Ch-Ua-Mobile", "?0");
         req.Headers.TryAddWithoutValidation("Sec-Ch-Ua-Platform", "\"Windows\"");
